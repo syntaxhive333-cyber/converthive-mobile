@@ -1,0 +1,14 @@
+name: Publish preview update
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  publish_update:
+    name: Publish update
+    type: update
+    environment: preview
+    params:
+      channel: preview
+      platform: android
+      message: Approved design UI with splash screen
