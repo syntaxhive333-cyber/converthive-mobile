@@ -14,7 +14,7 @@
     },
     "extra": {
       "eas": {
-        "projectId": "REPLACE_WITH_EAS_PROJECT_ID"
+        "projectId": "293e9f22-f100-4382-88ed-4354c54a0d75"
       }
     },
     "icon": "./assets/icon.png",
@@ -47,7 +47,7 @@
       "checkAutomatically": "ON_LOAD",
       "enabled": true,
       "fallbackToCacheTimeout": 0,
-      "url": "https://u.expo.dev/REPLACE_WITH_EAS_PROJECT_ID"
+      "url": "https://u.expo.dev/293e9f22-f100-4382-88ed-4354c54a0d75"
     },
     "userInterfaceStyle": "light",
     "version": "1.0.0",
