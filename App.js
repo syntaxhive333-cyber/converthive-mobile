@@ -42,22 +42,22 @@ const fmtColor = (f) => FMT[String(f).toLowerCase()] || '#5B6172';
 
 const POPULAR = [
   ['DOCX', 'PDF', 'Word to PDF', 'Perfect layout, every time'],
-  ['PDF', 'DOCX', 'PDF to Word', 'Edit any PDF like a doc'],
+  ['PDF', 'Compress', 'Compress PDF', 'Smaller PDF, same pages'],
   ['HEIC', 'JPG', 'HEIC to JPG', 'iPhone photos, anywhere'],
   ['JPG', 'PDF', 'Image to PDF', 'Photos into one document'],
-  ['XLSX', 'PDF', 'Excel to PDF', 'Sheets that print cleanly'],
-  ['PPTX', 'PDF', 'PowerPoint to PDF', 'Slides anyone can open'],
-  ['PDF', 'JPG', 'PDF to Image', 'Each page as a picture'],
+  ['XLSX', 'PDF', 'Excel to PDF', 'Sheets to clean PDF'],
+  ['PPTX', 'PDF', 'PowerPoint to PDF', 'Slides to PDF, free'],
+  ['PDF', 'DOCX', 'PDF to Word', 'Edit any PDF like a doc'],
   ['PNG', 'WEBP', 'PNG to WebP', 'Smaller images for web'],
 ];
 
 const CATEGORY_CARDS = [
   ['DOC', 'Documents', 'Word, PDF, ODT, RTF, TXT, Markdown, HTML', '14 tools'],
-  ['PDF', 'PDF tools', 'Merge, split, compress, sign, protect', '11 tools'],
+  ['PDF', 'PDF tools', 'Merge, split, compress, sign, protect', '12 tools'],
   ['JPG', 'Images', 'JPG, PNG, WebP, HEIC, GIF, SVG, resize', '12 tools'],
   ['XLSX', 'Excel & data', 'XLSX, CSV, JSON, XML, YAML', '8 tools'],
   ['PPTX', 'Presentations', 'PowerPoint to PDF & images', '4 tools'],
-  ['OCR', 'AI & OCR', 'Scan to Word, translate, summarise', '6 tools'],
+  ['OCR', 'AI & OCR', 'Scan to Word, translate, summarise', 'Soon'],
 ];
 
 const HISTORY_KEY = 'converthive-history-v1';
@@ -165,15 +165,16 @@ export default function App() {
     saveHistory([entry, ...historyRef.current]);
   }, [saveHistory]);
 
-  const addFiles = useCallback((assets) => {
+  const addFiles = useCallback((assets, preferredTo) => {
     const items = assets.map((a) => {
       const ext = extOf(a.name);
       const outputs = OUTPUTS[ext] || [];
+      const wanted = preferredTo ? String(preferredTo).toLowerCase() : null;
       return {
         id: idRef.current++,
         uri: a.uri, name: a.name, size: a.size || a.fileSize || 0,
-        to: outputs[0] || null,
-        status: outputs.length ? 'ready' : 'online-pro',
+        to: (wanted && outputs.includes(wanted)) ? wanted : (outputs[0] || null),
+        status: outputs.length ? 'ready' : 'unsupported',
         result: null, error: null,
         quality: 0.9, maxWidth: 0, rotate: 0, pageRange: '1',
       };
@@ -184,9 +185,9 @@ export default function App() {
     setTab('convert');
   }, []);
 
-  const pickDocuments = useCallback(async () => {
+  const pickDocuments = useCallback(async (preferredTo) => {
     const res = await DocumentPicker.getDocumentAsync({ multiple: true, copyToCacheDirectory: true });
-    if (!res.canceled && res.assets?.length) addFiles(res.assets);
+    if (!res.canceled && res.assets?.length) addFiles(res.assets, preferredTo);
   }, [addFiles]);
 
   const pickImages = useCallback(async () => {
@@ -267,7 +268,7 @@ export default function App() {
         anyDone = true;
       } else {
         for (const item of queue) {
-          if (item.status === 'ready' || item.status === 'error' || item.status === 'online-pro' || item.status === 'done') {
+          if (item.status === 'ready' || item.status === 'error' || item.status === 'unsupported' || item.status === 'done') {
             const r = await convertOne(item, QUALITY[quality]);
             if (r) anyDone = true;
           }
@@ -283,8 +284,15 @@ export default function App() {
   }, [queue, mergeMode, pdfItems, quality, convertOne, addHistory, pickDocuments]);
 
   const shareFile = useCallback(async (uri, name) => {
+    const MIME = {
+      pdf: 'application/pdf', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+      txt: 'text/plain', md: 'text/markdown', html: 'text/html', csv: 'text/csv',
+      json: 'application/json', xml: 'application/xml', yaml: 'application/yaml', zip: 'application/zip',
+    };
     if (await Sharing.isAvailableAsync()) {
-      await Sharing.shareAsync(uri, { dialogTitle: `Share ${name}` });
+      await Sharing.shareAsync(uri, { dialogTitle: `Share ${name}`, mimeType: MIME[extOf(name)] });
     } else {
       Alert.alert('Saved', `Saved in the app folder:\n${name}`);
     }
@@ -470,10 +478,10 @@ function HomeScreen({ greeting, online, history, onPick, onCamera, onTools, onHi
         <View style={styles.choosePill}><Text style={styles.chooseText}>Choose files</Text></View>
       </Press>
       <View style={styles.sourceChips}>
-        <Press style={styles.sourceChip} onPress={() => Alert.alert('Google Drive', 'Drive import is coming soon. Use Choose files for now.')} accessibilityRole="button">
+        <Press style={styles.sourceChip} onPress={() => onPick()} accessibilityRole="button">
           <Text style={styles.sourceChipText}>Google Drive</Text>
         </Press>
-        <Press style={styles.sourceChip} onPress={() => Alert.alert('Dropbox', 'Dropbox import is coming soon. Use Choose files for now.')} accessibilityRole="button">
+        <Press style={styles.sourceChip} onPress={() => onPick()} accessibilityRole="button">
           <Text style={styles.sourceChipText}>Dropbox</Text>
         </Press>
         <Press style={styles.sourceChip} onPress={onCamera} accessibilityRole="button">
@@ -487,7 +495,7 @@ function HomeScreen({ greeting, online, history, onPick, onCamera, onTools, onHi
       </View>
       <View style={styles.popGrid}>
         {POPULAR.map(([from, to, title, sub]) => (
-          <Press key={title} style={styles.popCard} onPress={onPick} accessibilityRole="button" accessibilityLabel={title}>
+          <Press key={title} style={styles.popCard} onPress={() => onPick(to === 'Compress' ? 'compress-pdf' : to.toLowerCase())} accessibilityRole="button" accessibilityLabel={title}>
             <View style={styles.badgePair}>
               <Badge>{from}</Badge>
               <Text style={styles.badgeArrow}>→</Text>
@@ -564,7 +572,9 @@ function ToolsScreen({ onPick }) {
         <View style={styles.list}>
           {tools.map((t, i) => (
             <View key={`${t.from}-${t.to}-${i}`} style={i > 0 ? styles.rowDivider : null}>
-              <Press style={styles.fileRow} onPress={onPick} accessibilityRole="button"
+              <Press style={styles.fileRow} onPress={() => onPick(t.status === 'offline'
+                  ? ({ compress: 'compress-pdf', split: 'split-zip', rotate: 'rotate-pdf', 'extract pages': 'extract-pdf', info: 'info-txt', merge: undefined }[t.to.toLowerCase()] ?? t.to.toLowerCase())
+                  : undefined)} accessibilityRole="button"
                 accessibilityLabel={`${t.from} to ${t.to}`}>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <View style={styles.badgePair}>
@@ -575,8 +585,8 @@ function ToolsScreen({ onPick }) {
                   <Text style={styles.fileSub} numberOfLines={1}>{t.note}</Text>
                 </View>
                 {t.status === 'offline'
-                  ? <View style={styles.pillReady}><Text style={styles.pillReadyText}>On device</Text></View>
-                  : <View style={styles.pillPro}><Text style={styles.pillProText}>Pro soon</Text></View>}
+                  ? <View style={styles.pillReady}><Text style={styles.pillReadyText}>Free</Text></View>
+                  : <View style={styles.pillPro}><Text style={styles.pillProText}>Coming soon</Text></View>}
               </Press>
             </View>
           ))}
@@ -705,7 +715,7 @@ function ConvertScreen(props) {
                 <View key={item.id} style={i > 0 ? styles.rowDivider : null}>
                   <FileRow
                     name={item.name}
-                    sub={`${formatSize(item.size)} · detected automatically${SERVER_ONLY_EXTS.includes(extOf(item.name)) ? ' · Pro engine coming' : ''}`}
+                    sub={`${formatSize(item.size)} · detected automatically${SERVER_ONLY_EXTS.includes(extOf(item.name)) ? ' · coming soon' : ' · free'}`}
                     right={(
                       <Pressable style={styles.removeBtn} onPress={() => onRemove(item.id)}
                         accessibilityRole="button" accessibilityLabel={`Remove ${item.name}`}>
@@ -731,13 +741,11 @@ function ConvertScreen(props) {
                 if (!outputs.length) {
                   return (
                     <Text key={item.id} style={styles.onlineNote}>
-                      {item.name}: {online
-                        ? 'Pro server-engine tool — coming with Pro. On-device tools work now.'
-                        : 'Pro server-engine tool — needs internet. On-device tools still work offline.'}
+                      {item.name}: this format cannot be converted on-device yet (coming soon). Every available tool is free.
                     </Text>
                   );
                 }
-                const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(extOf(item.name));
+                const isImage = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif'].includes(extOf(item.name));
                 return (
                   <View key={item.id} style={{ marginBottom: 12 }}>
                     {queue.length > 1 && <Text style={styles.queueFileLabel} numberOfLines={1}>{item.name}</Text>}
@@ -872,7 +880,7 @@ function HistoryScreen({ history, onShare, onClear }) {
             </View>
           ))}
           <Text style={styles.note}>
-            Nothing here leaves your phone. History is stored only on this device — Pro members will be able to keep files for 30 days.
+            Nothing here leaves your phone. History is stored only on this device, and every conversion is free.
           </Text>
         </>
       )}
@@ -905,12 +913,12 @@ function ProScreen({ online, todayCount }) {
 
   return (
     <ScrollView contentContainerStyle={styles.screen} showsVerticalScrollIndicator={false}>
-      <Header eyebrow="Your plan" title="Free plan" />
+      <Header eyebrow="Your plan" title="All tools free" />
 
       <View style={styles.usageCard}>
         <Text style={styles.usageTitle}>Today's usage</Text>
         <Text style={styles.usageSub}>
-          {todayCount} conversion{todayCount === 1 ? '' : 's'} today · on-device tools are free
+          {todayCount} conversion{todayCount === 1 ? '' : 's'} today · unlimited & free
         </Text>
         <View style={styles.meter}>
           <View style={[styles.meterFill, { width: `${Math.max(Math.min(todayCount * 20, 100), 3)}%` }]} />
@@ -919,14 +927,14 @@ function ProScreen({ online, todayCount }) {
 
       <View style={styles.proCard}>
         <View style={styles.proGlow} />
-        <Text style={styles.proEyebrow}>ConvertHive Pro</Text>
-        <Text style={styles.price}>$4.99 <Text style={styles.pricePer}>/ month</Text></Text>
-        <Text style={styles.proSub}>For people who convert every day.</Text>
+        <Text style={styles.proEyebrow}>ConvertHive — everything free</Text>
+        <Text style={styles.price}>$0 <Text style={styles.pricePer}>/ forever</Text></Text>
+        <Text style={styles.proSub}>Every feature and conversion, free for every user.</Text>
         {[
-          'Unlimited conversions, batch up to 50 files',
-          'Files up to 2 GB, priority speed',
-          'OCR + AI: scan to Word, summarise, translate',
-          'No ads · keep files 30 days · all devices',
+          'Unlimited conversions, batch queue + ZIP',
+          'Word, PDF, PowerPoint, Excel, images & data',
+          'Works offline — files never leave your phone',
+          'No ads · no account · all devices',
         ].map((point) => (
           <View key={point} style={styles.proPoint}>
             <Ionicons name="checkmark" size={17} color={AMBER} />
@@ -935,11 +943,11 @@ function ProScreen({ online, todayCount }) {
         ))}
         <Press
           style={styles.amberBtn} accessibilityRole="button"
-          onPress={() => Alert.alert('ConvertHive Pro', 'Pro is coming soon — on-device tools stay free.')}
+          onPress={() => Alert.alert('ConvertHive', 'All features are already unlocked and free. Enjoy!')}
         >
-          <Text style={styles.amberBtnText}>Start 7-day free trial</Text>
+          <Text style={styles.amberBtnText}>All features unlocked</Text>
         </Press>
-        <Text style={styles.proFoot}>Coming soon · Cancel anytime · Students get 50% off</Text>
+        <Text style={styles.proFoot}>Free forever · No card · No account</Text>
       </View>
 
       <View style={styles.brandRow}>
@@ -985,8 +993,8 @@ function ProScreen({ online, todayCount }) {
       </View>
 
       <Text style={styles.note}>
-        Privacy: on-device conversions never upload your files. Only Pro server-engine tools
-        (labelled Pro soon) will use the internet. Syntax Hive · syntaxhive.site · syntaxhive333@gmail.com
+        Privacy: conversions run on your phone and never upload your files. A few formats
+        (video, OCR, SVG) are coming soon. Syntax Hive · syntaxhive.site · syntaxhive333@gmail.com
       </Text>
     </ScrollView>
   );
