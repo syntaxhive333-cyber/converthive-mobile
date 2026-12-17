@@ -7,6 +7,9 @@ const pdf = require('../lib/pdf');
 const JSZip = require('jszip');
 const extra = require('../lib/extra');
 const XLSX = require('xlsx');
+const tools = require('../lib/tools');
+const { encodeQr } = require('../lib/qr');
+const { PDFDocument } = require('pdf-lib');
 
 let passed = 0;
 function ok(name, fn) {
@@ -255,7 +258,7 @@ function ok(name, fn) {
     const { CATALOGUE, OUTPUTS, SERVER_ONLY_EXTS } = require('../lib/catalogue');
     // every offline catalogue entry must have a real output route
     const route = { merge: 'merge', split: 'split-zip', rotate: 'rotate-pdf', 'extract pages': 'extract-pdf', info: 'info-txt', compress: 'compress-pdf', 'remove bg': 'x', image: 'pdf' };
-    for (const t of CATALOGUE.filter((c) => c.status === 'offline')) {
+    for (const t of CATALOGUE.filter((c) => c.status === 'offline' && !c.tool)) {
       const from = t.from.toLowerCase();
       let to = (route[t.to.toLowerCase()] || t.to.toLowerCase());
       if (from === 'image' && to === 'compress-pdf') to = 'compress-jpg';
@@ -264,6 +267,119 @@ function ok(name, fn) {
       assert.ok((OUTPUTS[from] || []).includes(to), `no route for ${t.from} -> ${t.to} (${to})`);
     }
     for (const ext of SERVER_ONLY_EXTS) assert.ok(!OUTPUTS[ext], `${ext} must not promise outputs`);
+  });
+
+
+  /* ---- new tools: PDF editor, image helpers, utilities, profile ---- */
+  await ok('PDF watermark/page numbers/add text/sign keep pages, valid PDF', async () => {
+    const src = await pdf.blocksToPdf([{ type: 'p', text: 'Hello page one' }], 'Doc');
+    const two = await pdf.mergePdfs([src, src]);
+    for (const out of [
+      await tools.watermarkPdf(two, 'CONFIDENTIAL'),
+      await tools.pageNumbersPdf(two),
+      await tools.addTextPdf(two, 'Approved', { position: 'top' }),
+      await tools.signPdf(two, { name: 'Sara Khan', strokes: [[{ x: 0.1, y: 0.8 }, { x: 0.5, y: 0.2 }, { x: 0.9, y: 0.7 }]], date: '17 Dec 2026' }),
+    ]) {
+      assert.ok(isPdf(out));
+      assert.strictEqual((await pdf.pdfInfo(out)).pages, 2);
+      assert.ok(out.length > two.length - 200);
+    }
+    await assert.rejects(() => tools.watermarkPdf(two, '  '));
+    await assert.rejects(() => tools.signPdf(two, {}));
+  });
+
+  await ok('PDF reorder/delete/rotate pages', async () => {
+    const a = await pdf.textToPdf('Alpha', 'A');
+    const b = await pdf.textToPdf('Bravo', 'B');
+    const c = await pdf.textToPdf('Charlie', 'C');
+    const merged = await pdf.mergePdfs([a, b, c]);
+    assert.strictEqual((await pdf.pdfInfo(await tools.reorderPages(merged, '3,1'))).pages, 2);
+    assert.strictEqual((await pdf.pdfInfo(await tools.deletePages(merged, [2]))).pages, 2);
+    await assert.rejects(() => tools.deletePages(merged, [1, 2, 3]));
+    const rotated = await tools.rotatePages(merged, [1], 90);
+    const doc = await PDFDocument.load(rotated);
+    assert.strictEqual(doc.getPage(0).getRotation().angle, 90);
+    assert.strictEqual(doc.getPage(1).getRotation().angle, 0);
+    assert.deepStrictEqual(tools.parsePageList('1-3,5,8-7'), [1, 2, 3, 5, 8, 7]);
+  });
+
+  await ok('PDF form fields list + fill + flatten', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([400, 400]);
+    const form = doc.getForm();
+    const name = form.createTextField('full_name');
+    name.addToPage(page, { x: 50, y: 300, width: 200, height: 24 });
+    const agree = form.createCheckBox('agree');
+    agree.addToPage(page, { x: 50, y: 260, width: 18, height: 18 });
+    const bytes = await doc.save();
+    const fields = await tools.getFormFields(bytes);
+    assert.deepStrictEqual(fields.map((f) => f.name).sort(), ['agree', 'full_name']);
+    const filled = await tools.fillFormFields(bytes, { full_name: 'Sara Khan', agree: 'yes' });
+    assert.ok(isPdf(filled));
+    assert.strictEqual((await tools.getFormFields(filled)).length, 0); // flattened
+    const plain = await pdf.textToPdf('no form', 'x');
+    assert.deepStrictEqual(await tools.getFormFields(plain), []);
+    await assert.rejects(() => tools.fillFormFields(plain, { a: 'b' }));
+  });
+
+  await ok('Image presets/crop/target-KB search/collage layout', async () => {
+    assert.ok(tools.IMAGE_PRESETS.some((p) => p.id === 'passport' && p.width === 413));
+    assert.ok(tools.IMAGE_PRESETS.some((p) => p.id === 'youtube-thumb' && p.height === 720));
+    assert.deepStrictEqual(tools.FAVICON_SIZES, [16, 32, 48, 64, 128, 180, 192, 512]);
+    const crop = tools.centreCropRect(2000, 1000, 1080, 1080);
+    assert.strictEqual(crop.width, 1000); assert.strictEqual(crop.originX, 500);
+    // fake encoder: size grows with quality
+    const result = await tools.compressToTarget(async (q) => ({ size: Math.round(20000 + q * 300000) }), 100 * 1024);
+    assert.ok(result.underTarget); assert.ok(result.size <= 100 * 1024);
+    const impossible = await tools.compressToTarget(async () => ({ size: 500000 }), 50 * 1024);
+    assert.strictEqual(impossible.underTarget, false);
+    const layout = tools.collageLayout(4);
+    assert.strictEqual(layout.cols, 2); assert.strictEqual(layout.cells.length, 4);
+  });
+
+  await ok('Utilities: units/currency/password/words/json/base64/colour', () => {
+    assert.ok(Math.abs(tools.convertUnit('length', 1, 'mi', 'km') - 1.609344) < 1e-9);
+    assert.strictEqual(tools.convertUnit('temperature', 100, 'C', 'F'), 212);
+    assert.ok(Math.abs(tools.convertUnit('weight', 1, 'kg', 'lb') - 2.20462) < 1e-4);
+    assert.strictEqual(tools.convertCurrency(tools.CURRENCY.rates.PKR, 'PKR', 'USD'), 1);
+    assert.ok(tools.CURRENCY.updated); // rates are date-labelled, not live
+    let seed = 42; const rng = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const pw = tools.generatePassword({ length: 20, symbols: true }, rng);
+    assert.strictEqual(pw.length, 20);
+    assert.strictEqual(tools.generatePassword({ length: 12 }, rng).length, 12);
+    const wc = tools.wordCount('One two three. Four five!');
+    assert.strictEqual(wc.words, 5); assert.strictEqual(wc.sentences, 2);
+    assert.strictEqual(tools.formatJson('{"a":1}'), '{\n  "a": 1\n}');
+    assert.strictEqual(tools.validateJson('{bad').valid, false);
+    assert.strictEqual(tools.base64ToText(tools.textToBase64('héllo ✓')), 'héllo ✓');
+    assert.throws(() => tools.base64ToText('!!!not base64!!!'));
+    const colour = tools.describeColor('#5B3DF0');
+    assert.strictEqual(colour.rgb, 'rgb(91, 61, 240)');
+    assert.strictEqual(tools.rgbToHex(...Object.values(tools.hslToRgb(colour.h, colour.s, colour.l))), '#5B3DF0');
+  });
+
+  await ok('QR encoder produces structured modules', () => {
+    const qr = encodeQr('https://converthive-web.vercel.app');
+    assert.strictEqual(qr.modules.length, qr.size);
+    assert.ok(qr.modules.every((row) => row.length === qr.size));
+    // finder pattern corners
+    assert.strictEqual(qr.modules[0][0], true);
+    assert.strictEqual(qr.modules[0][qr.size - 1], true);
+    assert.strictEqual(qr.modules[qr.size - 1][0], true);
+    assert.deepStrictEqual(encodeQr('hello').modules, encodeQr('hello').modules);
+  });
+
+  await ok('Profile validation + history export/import roundtrip', () => {
+    assert.deepStrictEqual(tools.validateProfile({ name: ' Sara ', email: 'sara@example.com' }),
+      { name: 'Sara', email: 'sara@example.com' });
+    assert.throws(() => tools.validateProfile({ email: 'not-an-email' }));
+    const history = [{ id: '1', name: 'a.pdf', uri: 'file:///a.pdf', size: 10, from: 'a.docx', to: 'pdf', at: '2026-12-17T10:00:00.000Z' }];
+    const exported = tools.exportHistory(history, { name: 'Sara', email: '' });
+    const imported = tools.importHistory(exported);
+    assert.strictEqual(imported.history.length, 1);
+    assert.strictEqual(imported.profile.name, 'Sara');
+    assert.throws(() => tools.importHistory('{"nope":true}'));
+    assert.throws(() => tools.importHistory('not json'));
   });
 
   console.log(`\nAll ${passed} tests passed.`);

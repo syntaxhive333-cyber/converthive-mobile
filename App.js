@@ -1,19 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, Animated, Easing, Image, Pressable, ScrollView,
-  StyleSheet, Text, TextInput, View,
+  Linking, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as Sharing from 'expo-sharing';
 import * as Network from 'expo-network';
+import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 
 import { CATALOGUE, OUTPUTS, OUTPUT_LABELS, SERVER_ONLY_EXTS } from './lib/catalogue';
 import { convertFile, mergePdfFiles, zipResults, requestOnlinePro, extOf, formatSize } from './lib/engine';
 import { updateInfo, checkForUpdate, downloadUpdate, restartToInstall, launchUpdateCheck } from './lib/updates';
+import tools from './lib/tools';
+import { encodeQr } from './lib/qr';
+import {
+  runPdfTool, readFormFields, readPdfPageCount, imagePreset, imageCompressToTarget,
+  imageFlipRotate, imageFaviconPack, imageCollagePdf, saveQr, saveText,
+} from './lib/toolEngine';
 
 // Approved ConvertHive design tokens (same as iOS web app)
 const BG = '#F4F5F8';
@@ -56,14 +63,17 @@ const POPULAR = [
 
 const CATEGORY_CARDS = [
   ['DOC', 'Documents', 'Word, PDF, ODT, RTF, TXT, Markdown, HTML', '14 tools'],
-  ['PDF', 'PDF tools', 'Merge, split, compress, sign, protect', '12 tools'],
-  ['JPG', 'Images', 'JPG, PNG, WebP, HEIC, GIF, SVG, resize', '12 tools'],
+  ['PDF', 'PDF tools', 'Merge, split, compress, sign, watermark, forms', '16 tools'],
+  ['JPG', 'Images', 'Resize presets, compress to KB, favicon, collage', '15 tools'],
   ['XLSX', 'Excel & data', 'XLSX, CSV, JSON, XML, YAML', '8 tools'],
   ['PPTX', 'Presentations', 'PowerPoint to PDF & images', '4 tools'],
   ['OCR', 'AI & OCR', 'Scan to Word, translate, summarise', 'Soon'],
+  ['QR', 'Utilities', 'QR code, units, currency, password, colour', '8 tools'],
 ];
 
 const HISTORY_KEY = 'converthive-history-v1';
+const PROFILE_KEY = 'converthive-profile-v1';
+const SETTINGS_KEY = 'converthive-settings-v1';
 const QUALITY = { smaller: 0.65, balanced: 0.85, best: 0.98 };
 
 function Logo({ size = 38 }) {
@@ -123,6 +133,8 @@ export default function App() {
   const [history, setHistory] = useState([]);
   const [updateBanner, setUpdateBanner] = useState(false);
   const [splashDone, setSplashDone] = useState(false);
+  const [tool, setTool] = useState(null);
+  const [profile, setProfile] = useState({ name: '', email: '' });
   const [phase, setPhase] = useState('idle'); // idle | converting | done
   const [progress, setProgress] = useState(0);
   const [mergeMode, setMergeMode] = useState(false);
@@ -154,6 +166,12 @@ export default function App() {
     });
     AsyncStorage.getItem(HISTORY_KEY).then((raw) => {
       if (raw) { try { setHistory(JSON.parse(raw)); } catch (e) {} }
+    });
+    AsyncStorage.getItem(SETTINGS_KEY).then((raw) => {
+      if (raw) { try { const v = JSON.parse(raw); if (v.quality) setQuality(v.quality); } catch (e) {} }
+    });
+    AsyncStorage.getItem(PROFILE_KEY).then((raw) => {
+      if (raw) { try { setProfile(JSON.parse(raw)); } catch (e) {} }
     });
     launchUpdateCheck().then((status) => { if (status === 'available') setUpdateBanner(true); });
     return () => sub && sub.remove && sub.remove();
@@ -342,12 +360,18 @@ export default function App() {
             onTools={() => setTab('tools')} onHistory={() => setTab('history')}
           />
         )}
-        {tab === 'tools' && <ToolsScreen onPick={pickDocuments} />}
+        {tab === 'tools' && !tool && <ToolsScreen onPick={pickDocuments} onOpenTool={setTool} />}
+        {tab === 'tools' && tool && (
+          <ToolScreen tool={tool} onBack={() => setTool(null)} onShare={shareFile} onHistory={addHistory} />
+        )}
         {tab === 'convert' && (
           <ConvertScreen
             queue={queue} phase={phase} progress={progress} error={error}
             mergeMode={mergeMode} setMergeMode={setMergeMode}
-            quality={quality} setQuality={setQuality}
+            quality={quality} setQuality={(q) => {
+              setQuality(q);
+              AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify({ quality: q })).catch(() => {});
+            }}
             online={online} doneResults={doneResults}
             onBack={() => setTab('home')} onPick={pickDocuments}
             onChange={updateItem}
@@ -359,10 +383,20 @@ export default function App() {
         {tab === 'history' && (
           <HistoryScreen history={history} onShare={shareFile} onClear={() => saveHistory([])} />
         )}
-        {tab === 'pro' && <ProScreen online={online} todayCount={todayCount} />}
+        {tab === 'pro' && (
+          <ProScreen
+            online={online} todayCount={todayCount} profile={profile}
+            history={history} onShare={shareFile}
+            onSaveProfile={async (next) => {
+              setProfile(next);
+              try { await AsyncStorage.setItem(PROFILE_KEY, JSON.stringify(next)); } catch (e) {}
+            }}
+            onImportHistory={(rows) => saveHistory(rows)}
+          />
+        )}
       </Animated.View>
 
-      <BottomNav tab={tab} setTab={setTab} />
+      <BottomNav tab={tab} setTab={(t) => { setTab(t); if (t !== 'tools') setTool(null); }} />
       {!splashDone && <Splash onDone={() => setSplashDone(true)} />}
     </View>
   );
@@ -538,7 +572,7 @@ function HomeScreen({ greeting, online, history, onPick, onCamera, onTools, onHi
   );
 }
 
-function ToolsScreen({ onPick }) {
+function ToolsScreen({ onPick, onOpenTool }) {
   const [query, setQuery] = useState('');
   const tools = useMemo(() => CATALOGUE.filter((t) =>
     `${t.from} ${t.to} ${t.note} ${t.category}`.toLowerCase().includes(query.trim().toLowerCase())
@@ -563,7 +597,7 @@ function ToolsScreen({ onPick }) {
       {!query && CATEGORY_CARDS.map(([tag, name, sub, count]) => (
         <Press
           key={name} style={styles.catCard} accessibilityRole="button" accessibilityLabel={name}
-          onPress={() => setQuery(name === 'AI & OCR' ? 'OCR' : name === 'Presentations' ? 'PPTX' : name.split(' ')[0])}
+          onPress={() => setQuery(name === 'AI & OCR' ? 'OCR' : name === 'Presentations' ? 'PPTX' : name === 'Utilities' ? 'Utilities' : name === 'PDF tools' ? 'PDF Tools' : name === 'Excel & data' ? 'Excel & Data' : name.split(' ')[0])}
         >
           <View style={[styles.fileTile, { backgroundColor: fmtColor(tag) }]}>
             <Text style={styles.fileTileText}>{tag}</Text>
@@ -580,9 +614,9 @@ function ToolsScreen({ onPick }) {
         <View style={styles.list}>
           {tools.map((t, i) => (
             <View key={`${t.from}-${t.to}-${i}`} style={i > 0 ? styles.rowDivider : null}>
-              <Press style={styles.fileRow} onPress={() => onPick(t.status === 'offline'
+              <Press style={styles.fileRow} onPress={() => (t.tool ? onOpenTool(t.tool) : onPick(t.status === 'offline'
                   ? ({ compress: 'compress-pdf', split: 'split-zip', rotate: 'rotate-pdf', 'extract pages': 'extract-pdf', info: 'info-txt', merge: undefined }[t.to.toLowerCase()] ?? t.to.toLowerCase())
-                  : undefined)} accessibilityRole="button"
+                  : undefined))} accessibilityRole="button"
                 accessibilityLabel={`${t.from} to ${t.to}`}>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <View style={styles.badgePair}>
@@ -896,7 +930,7 @@ function HistoryScreen({ history, onShare, onClear }) {
   );
 }
 
-function ProScreen({ online, todayCount }) {
+function ProScreen({ online, todayCount, profile, history, onShare, onSaveProfile, onImportHistory }) {
   const info = updateInfo();
   const [status, setStatus] = useState('');
   const [phase, setPhase] = useState('idle');
@@ -958,6 +992,31 @@ function ProScreen({ online, todayCount }) {
         <Text style={styles.proFoot}>Free forever · No card · No account</Text>
       </View>
 
+
+      <ProfileCard
+        profile={profile} history={history} onShare={onShare}
+        onSaveProfile={onSaveProfile} onImportHistory={onImportHistory}
+      />
+
+      <View style={[styles.usageCard, { marginTop: 4 }]}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <Ionicons name="code-slash-outline" size={21} color={BRAND} />
+          <Text style={styles.usageTitle}>Developer API</Text>
+        </View>
+        <Text style={styles.usageSub}>
+          Convert files from your own app or website with the ConvertHive API.
+          Keys and docs live on the web — everything in this app stays free.
+        </Text>
+        <Press style={styles.ghostBtn} accessibilityRole="button"
+          onPress={() => Linking.openURL('https://converthive-web.vercel.app')}>
+          <Text style={styles.ghostBtnText}>Open API docs on the web</Text>
+        </Press>
+        <Text style={[styles.fileSub, { marginTop: 10 }]}>
+          Exact-layout Office conversion and cloud sync need our server engine and are
+          coming soon — nothing in this app is faked or paywalled meanwhile.
+        </Text>
+      </View>
+
       <View style={styles.brandRow}>
         <Logo size={34} />
         <View>
@@ -1008,6 +1067,70 @@ function ProScreen({ online, todayCount }) {
   );
 }
 
+function ProfileCard({ profile, history, onShare, onSaveProfile, onImportHistory }) {
+  const [name, setName] = useState(profile?.name || '');
+  const [email, setEmail] = useState(profile?.email || '');
+  const [message, setMessage] = useState('');
+  useEffect(() => { setName(profile?.name || ''); setEmail(profile?.email || ''); }, [profile]);
+
+  const save = async () => {
+    try {
+      const next = tools.validateProfile({ name, email });
+      await onSaveProfile(next);
+      setMessage('Profile saved on this device.');
+    } catch (e) { setMessage(e.message); }
+  };
+  const exportAll = async () => {
+    try {
+      const file = await saveText(tools.exportHistory(history, profile), 'converthive-history-export.json');
+      onShare(file.uri, file.name);
+    } catch (e) { setMessage(e.message || 'Export failed.'); }
+  };
+  const importAll = async () => {
+    const res = await DocumentPicker.getDocumentAsync({ multiple: false, copyToCacheDirectory: true, type: 'application/json' });
+    if (res.canceled || !res.assets?.length) return;
+    try {
+      const text = await FileSystem.readAsStringAsync(res.assets[0].uri);
+      const imported = tools.importHistory(text);
+      const merged = [...imported.history, ...history]
+        .filter((h, i, arr) => arr.findIndex((x) => x.id === h.id) === i)
+        .sort((a, b) => new Date(b.at) - new Date(a.at));
+      onImportHistory(merged);
+      if (imported.profile) onSaveProfile(imported.profile);
+      setMessage(`Imported ${imported.history.length} history item${imported.history.length === 1 ? '' : 's'}.`);
+    } catch (e) { setMessage(e.message || 'Import failed.'); }
+  };
+
+  return (
+    <View style={[styles.usageCard, { marginTop: 18 }]}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Ionicons name="person-circle-outline" size={22} color={BRAND} />
+        <Text style={styles.usageTitle}>Your profile</Text>
+      </View>
+      <Text style={styles.usageSub}>
+        Stored only on this phone — no account needed, nothing uploaded.
+        Cloud sync across devices is coming soon.
+      </Text>
+      <ToolInput label="Name" value={name} onChangeText={setName} placeholder="Your name" />
+      <ToolInput label="Email" value={email} onChangeText={setEmail} placeholder="you@example.com"
+        keyboardType="email-address" autoCapitalize="none" />
+      <Press style={styles.primaryBtn} onPress={save} accessibilityRole="button">
+        <Text style={styles.primaryBtnText}>Save profile</Text>
+      </Press>
+      <View style={styles.twoBtns}>
+        <Press style={styles.ghostBtn} onPress={exportAll} accessibilityRole="button">
+          <Text style={styles.ghostBtnText}>Export history</Text>
+        </Press>
+        <Press style={styles.ghostBtn} onPress={importAll} accessibilityRole="button">
+          <Text style={styles.ghostBtnText}>Import history</Text>
+        </Press>
+      </View>
+      {!!message && <Text style={styles.updateStatus}>{message}</Text>}
+    </View>
+  );
+}
+
+
 function InfoRow({ label, value }) {
   return (
     <View style={styles.infoRow}>
@@ -1015,6 +1138,519 @@ function InfoRow({ label, value }) {
       <Text style={styles.infoValue}>{value}</Text>
     </View>
   );
+}
+
+/* ---------------- New tools (PDF editor, image tools, utilities) ---------------- */
+
+const TOOL_META = {
+  'pdf-watermark': ['Watermark PDF', 'Diagonal text on every page'],
+  'pdf-pagenumbers': ['Page numbers', 'Number every page'],
+  'pdf-addtext': ['Add text to PDF', 'Stamp a line of text on pages'],
+  'pdf-reorder': ['Reorder pages', 'Rearrange pages in any order'],
+  'pdf-delete': ['Delete pages', 'Remove pages you do not need'],
+  'pdf-rotate': ['Rotate pages', 'Rotate chosen pages 90°'],
+  'pdf-sign': ['Sign PDF', 'Type or draw your signature'],
+  'pdf-fillform': ['Fill PDF form', 'Fill interactive form fields'],
+  'image-preset': ['Resize preset', 'Passport, Instagram, YouTube sizes'],
+  'image-targetkb': ['Compress to target KB', 'Shrink under a size limit'],
+  'image-flip': ['Flip / rotate image', 'Mirror or rotate a photo'],
+  'image-favicon': ['Favicon pack', 'All icon sizes in one ZIP'],
+  'image-collage': ['Collage PDF', 'Grid collage, print-ready PDF'],
+  qr: ['QR code generator', 'For links, Wi-Fi, text'],
+  unit: ['Unit converter', 'Length, weight, temperature…'],
+  currency: ['Currency converter', 'Approximate reference rates'],
+  password: ['Password generator', 'Strong random passwords'],
+  wordcount: ['Word counter', 'Words, characters, reading time'],
+  json: ['JSON formatter', 'Pretty-print and validate'],
+  base64: ['Base64', 'Encode and decode text'],
+  colour: ['Colour converter', 'HEX · RGB · HSL'],
+};
+
+function ToolShell({ tool, onBack, children }) {
+  const [title, sub] = TOOL_META[tool] || ['Tool', ''];
+  return (
+    <ScrollView contentContainerStyle={styles.screen} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+      <View style={styles.convertHead}>
+        <Pressable style={styles.iconBtn} onPress={onBack} accessibilityRole="button" accessibilityLabel="Back to tools">
+          <Ionicons name="chevron-back" size={21} color={INK} />
+        </Pressable>
+        <View style={{ flex: 1 }}>
+          <Text style={styles.convertTitle}>{title}</Text>
+          <Text style={styles.convertSub}>{sub} · free · on-device</Text>
+        </View>
+        <View style={styles.pillReady}><Text style={styles.pillReadyText}>Free</Text></View>
+      </View>
+      {children}
+    </ScrollView>
+  );
+}
+
+function ToolInput({ label, style, ...props }) {
+  return (
+    <View style={{ marginTop: 14 }}>
+      {!!label && <Text style={styles.toolLabel}>{label}</Text>}
+      <TextInput
+        style={[styles.toolInput, style]} placeholderTextColor={MUTED}
+        accessibilityLabel={label || props.placeholder} {...props}
+      />
+    </View>
+  );
+}
+
+function ChipRow({ options, value, onChange }) {
+  return (
+    <View style={[styles.formatChips, { marginTop: 10 }]}>
+      {options.map(([v, label]) => (
+        <Press key={String(v)} style={[styles.smallChip, value === v && styles.smallChipSelected]}
+          accessibilityRole="button" accessibilityState={{ selected: value === v }}
+          onPress={() => onChange(v)}>
+          <Text style={[styles.smallChipText, value === v && { color: BRAND }]}>{label}</Text>
+        </Press>
+      ))}
+    </View>
+  );
+}
+
+function ToolResult({ result, onShare }) {
+  if (!result) return null;
+  return (
+    <View style={{ marginTop: 18 }}>
+      <View style={styles.list}>
+        <FileRow name={result.name} sub={formatSize(result.size)}
+          right={<View style={styles.pillReady}><Text style={styles.pillReadyText}>Ready</Text></View>} />
+      </View>
+      <Press style={styles.primaryBtn} onPress={() => onShare(result.uri, result.name)} accessibilityRole="button">
+        <Text style={styles.primaryBtnText}>Download / Share file</Text>
+      </Press>
+    </View>
+  );
+}
+
+function useToolRunner(onHistory) {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+  const run = async (fn, label) => {
+    setBusy(true); setError(''); setResult(null);
+    try {
+      const r = await fn();
+      setResult(r);
+      if (onHistory && r && r.name) {
+        onHistory({
+          id: `${Date.now()}-tool`, name: r.name, uri: r.uri, size: r.size,
+          from: label || 'Tool', to: 'tool', at: new Date().toISOString(),
+        });
+      }
+      return r;
+    } catch (e) {
+      setError(e.message || 'Something went wrong.');
+      return null;
+    } finally { setBusy(false); }
+  };
+  return { busy, result, error, run, setError };
+}
+
+function RunButton({ busy, label, onPress }) {
+  return (
+    <Press style={styles.primaryBtn} onPress={onPress} disabled={busy} accessibilityRole="button">
+      {busy ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryBtnText}>{label}</Text>}
+    </Press>
+  );
+}
+
+function PdfToolScreen({ tool, onBack, onShare, onHistory }) {
+  const [file, setFile] = useState(null);
+  const [pageCount, setPageCount] = useState(0);
+  const [text, setText] = useState(tool === 'pdf-watermark' ? 'CONFIDENTIAL' : '');
+  const [pages, setPages] = useState('');
+  const [position, setPosition] = useState('bottom');
+  const [fields, setFields] = useState(null);
+  const [values, setValues] = useState({});
+  const [strokes, setStrokes] = useState([]);
+  const padRef = useRef(null);
+  const { busy, result, error, run, setError } = useToolRunner(onHistory);
+  const kind = tool.replace('pdf-', '');
+
+  const pick = async () => {
+    const res = await DocumentPicker.getDocumentAsync({ multiple: false, copyToCacheDirectory: true, type: 'application/pdf' });
+    if (res.canceled || !res.assets?.length) return;
+    const asset = { uri: res.assets[0].uri, name: res.assets[0].name, size: res.assets[0].size || 0 };
+    setFile(asset); setFields(null); setValues({});
+    try {
+      setPageCount(await readPdfPageCount(asset));
+      if (kind === 'fillform') {
+        const found = await readFormFields(asset);
+        setFields(found);
+        if (!found.length) setError('This PDF has no fillable form fields. Try Add text or Sign instead.');
+      }
+    } catch (e) { setError(`Could not open that PDF: ${e.message || e}`); }
+  };
+
+  const execute = () => {
+    if (!file) { setError('Choose a PDF first.'); return; }
+    const params = {
+      text, position,
+      order: pages, pages: pages || undefined, angle: 90,
+      name: text, strokes, date: new Date().toLocaleDateString(),
+      values,
+    };
+    run(() => runPdfTool(file, kind, params), TOOL_META[tool][0]);
+  };
+
+  const padHandlers = {
+    onStartShouldSetResponder: () => true,
+    onMoveShouldSetResponder: () => true,
+    onResponderGrant: (e) => {
+      const { locationX, locationY } = e.nativeEvent;
+      padRef.current = { w: 320, h: 120 };
+      setStrokes((s) => [...s, [{ x: locationX / 320, y: locationY / 120 }]]);
+    },
+    onResponderMove: (e) => {
+      const { locationX, locationY } = e.nativeEvent;
+      setStrokes((s) => {
+        if (!s.length) return s;
+        const next = s.slice();
+        next[next.length - 1] = [...next[next.length - 1], {
+          x: Math.max(0, Math.min(1, locationX / 320)),
+          y: Math.max(0, Math.min(1, locationY / 120)),
+        }];
+        return next;
+      });
+    },
+  };
+
+  return (
+    <ToolShell tool={tool} onBack={onBack}>
+      <Text style={styles.step}>1 · Your PDF</Text>
+      {file ? (
+        <View style={styles.list}>
+          <FileRow name={file.name} sub={`${formatSize(file.size)}${pageCount ? ` · ${pageCount} page${pageCount === 1 ? '' : 's'}` : ''}`}
+            right={<Pressable style={styles.removeBtn} onPress={() => { setFile(null); setPageCount(0); }} accessibilityRole="button" accessibilityLabel="Remove file">
+              <Ionicons name="close" size={17} color={MUTED} /></Pressable>} />
+        </View>
+      ) : (
+        <Press style={styles.dropZone} onPress={pick} accessibilityRole="button" accessibilityLabel="Choose a PDF">
+          <View style={styles.dropIcon}><Ionicons name="document-text-outline" size={28} color="#fff" /></View>
+          <Text style={styles.dropTitle}>Choose a PDF</Text>
+          <Text style={styles.dropSub}>Stays on your phone — never uploaded</Text>
+          <View style={styles.choosePill}><Text style={styles.chooseText}>Choose PDF</Text></View>
+        </Press>
+      )}
+
+      <Text style={styles.step}>2 · Options</Text>
+      {(kind === 'watermark' || kind === 'addtext') && (
+        <ToolInput label={kind === 'watermark' ? 'Watermark text' : 'Text to add'} value={text} onChangeText={setText}
+          placeholder={kind === 'watermark' ? 'CONFIDENTIAL' : 'e.g. Approved'} />
+      )}
+      {kind === 'addtext' && (
+        <ChipRow options={[['top', 'Top'], ['center', 'Centre'], ['bottom', 'Bottom']]} value={position} onChange={setPosition} />
+      )}
+      {kind === 'reorder' && (
+        <ToolInput label={`New page order${pageCount ? ` (1–${pageCount})` : ''}`} value={pages} onChangeText={setPages}
+          placeholder="e.g. 3,1,2" keyboardType="numbers-and-punctuation" />
+      )}
+      {(kind === 'delete' || kind === 'rotate') && (
+        <ToolInput label={kind === 'delete' ? 'Pages to delete' : 'Pages to rotate (blank = all)'}
+          value={pages} onChangeText={setPages} placeholder="e.g. 2,4-6" keyboardType="numbers-and-punctuation" />
+      )}
+      {kind === 'pagenumbers' && (
+        <Text style={styles.note}>Adds “Page 1 of {pageCount || '…'}” at the bottom centre of every page.</Text>
+      )}
+      {kind === 'sign' && (
+        <>
+          <ToolInput label="Type your signature (optional if you draw)" value={text} onChangeText={setText} placeholder="Your name" />
+          <Text style={[styles.toolLabel, { marginTop: 16 }]}>Or draw it</Text>
+          <View style={styles.signPad} {...padHandlers} accessibilityLabel="Signature drawing pad">
+            {strokes.flatMap((stroke, si) => stroke.map((p, pi) => (
+              <View key={`${si}-${pi}`} style={[styles.signDot, { left: p.x * 320 - 2, top: p.y * 120 - 2 }]} />
+            )))}
+            {strokes.length === 0 && <Text style={styles.signHint}>Draw here with your finger</Text>}
+          </View>
+          {strokes.length > 0 && (
+            <Pressable style={styles.textBtn} onPress={() => setStrokes([])} accessibilityRole="button">
+              <Text style={styles.textBtnText}>Clear drawing</Text>
+            </Pressable>
+          )}
+          <Text style={styles.note}>Signature is placed bottom-right of the last page with the date. This is a visual signature, not a cryptographic certificate.</Text>
+        </>
+      )}
+      {kind === 'fillform' && fields && fields.length > 0 && fields.map((f) => (
+        <ToolInput key={f.name} label={f.name} value={values[f.name] || ''}
+          onChangeText={(v) => setValues((prev) => ({ ...prev, [f.name]: v }))}
+          placeholder={f.checked !== null ? 'yes / no' : f.value || 'Type here'} />
+      ))}
+
+      {!!error && <Text style={styles.errorBox}>{error}</Text>}
+      <RunButton busy={busy} label={TOOL_META[tool][0]} onPress={execute} />
+      <ToolResult result={result} onShare={onShare} />
+    </ToolShell>
+  );
+}
+
+function ImageToolScreen({ tool, onBack, onShare, onHistory }) {
+  const [files, setFiles] = useState([]);
+  const [preset, setPreset] = useState(tools.IMAGE_PRESETS[0]);
+  const [targetKB, setTargetKB] = useState('100');
+  const [flip, setFlip] = useState('horizontal');
+  const [rotate, setRotate] = useState(0);
+  const { busy, result, error, run, setError } = useToolRunner(onHistory);
+  const kind = tool.replace('image-', '');
+  const multi = kind === 'collage';
+
+  const pick = async () => {
+    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    if (!perm.granted) { Alert.alert('Permission needed', 'Allow photo access to pick images.'); return; }
+    const res = await ImagePicker.launchImageLibraryAsync({ allowsMultipleSelection: multi, quality: 1 });
+    if (!res.canceled && res.assets?.length) {
+      setFiles(res.assets.map((a) => ({
+        uri: a.uri,
+        name: a.fileName || `photo-${Date.now()}.jpg`,
+        size: a.fileSize || 0,
+      })));
+    }
+  };
+
+  const execute = () => {
+    if (!files.length) { setError(multi ? 'Pick at least two images first.' : 'Pick an image first.'); return; }
+    if (multi && files.length < 2) { setError('Pick at least two images for a collage.'); return; }
+    run(async () => {
+      if (kind === 'preset') return imagePreset(files[0], preset);
+      if (kind === 'targetkb') {
+        const r = await imageCompressToTarget(files[0], Number(targetKB) || 100);
+        if (!r.underTarget) Alert.alert('Compressed', `Smallest possible was ${r.achievedKB} KB (target ${targetKB} KB).`);
+        return r;
+      }
+      if (kind === 'flip') return imageFlipRotate(files[0], { flip: flip === 'none' ? null : flip, rotate });
+      if (kind === 'favicon') return imageFaviconPack(files[0]);
+      return imageCollagePdf(files);
+    }, TOOL_META[tool][0]);
+  };
+
+  return (
+    <ToolShell tool={tool} onBack={onBack}>
+      <Text style={styles.step}>1 · Your image{multi ? 's' : ''}</Text>
+      {files.length ? (
+        <View style={styles.list}>
+          {files.map((f, i) => (
+            <View key={`${f.uri}-${i}`} style={i > 0 ? styles.rowDivider : null}>
+              <FileRow name={f.name} sub={formatSize(f.size)}
+                right={<Pressable style={styles.removeBtn} onPress={() => setFiles(files.filter((_, j) => j !== i))}
+                  accessibilityRole="button" accessibilityLabel={`Remove ${f.name}`}>
+                  <Ionicons name="close" size={17} color={MUTED} /></Pressable>} />
+            </View>
+          ))}
+        </View>
+      ) : (
+        <Press style={styles.dropZone} onPress={pick} accessibilityRole="button" accessibilityLabel="Choose image">
+          <View style={styles.dropIcon}><Ionicons name="image-outline" size={28} color="#fff" /></View>
+          <Text style={styles.dropTitle}>Choose image{multi ? 's' : ''}</Text>
+          <Text style={styles.dropSub}>JPG, PNG, WebP, HEIC — stays on your phone</Text>
+          <View style={styles.choosePill}><Text style={styles.chooseText}>Choose image{multi ? 's' : ''}</Text></View>
+        </Press>
+      )}
+      {files.length > 0 && (
+        <Press style={[styles.ghostBtn, { marginTop: 12 }]} onPress={pick} accessibilityRole="button">
+          <Text style={styles.ghostBtnText}>{multi ? 'Add more images' : 'Choose a different image'}</Text>
+        </Press>
+      )}
+
+      <Text style={styles.step}>2 · Options</Text>
+      {kind === 'preset' && (
+        <View style={styles.formatChips}>
+          {tools.IMAGE_PRESETS.map((p) => (
+            <Press key={p.id} style={[styles.formatChip, preset.id === p.id && styles.formatChipSelected]}
+              accessibilityRole="button" accessibilityState={{ selected: preset.id === p.id }}
+              onPress={() => setPreset(p)}>
+              <Text style={[styles.formatChipText, preset.id === p.id && { color: BRAND }]}>
+                {p.label} · {p.width}×{p.height}
+              </Text>
+            </Press>
+          ))}
+        </View>
+      )}
+      {kind === 'preset' && <Text style={styles.note}>Centre-cropped to the exact size ({preset.note}). Output is JPG.</Text>}
+      {kind === 'targetkb' && (
+        <>
+          <ToolInput label="Target size (KB)" value={targetKB} onChangeText={setTargetKB} keyboardType="numeric" placeholder="100" />
+          <ChipRow options={[['50', '50 KB'], ['100', '100 KB'], ['200', '200 KB'], ['500', '500 KB']]}
+            value={targetKB} onChange={setTargetKB} />
+          <Text style={styles.note}>Perfect for forms that demand “photo under 100 KB”. Quality is searched automatically; dimensions shrink only if needed.</Text>
+        </>
+      )}
+      {kind === 'flip' && (
+        <>
+          <Text style={styles.toolLabel}>Flip</Text>
+          <ChipRow options={[['none', 'None'], ['horizontal', 'Mirror ↔'], ['vertical', 'Flip ↕']]} value={flip} onChange={setFlip} />
+          <Text style={[styles.toolLabel, { marginTop: 14 }]}>Rotate</Text>
+          <ChipRow options={[[0, '0°'], [90, '90°'], [180, '180°'], [270, '270°']]} value={rotate} onChange={setRotate} />
+          <Text style={styles.note}>Photo filters need a native app update and are coming soon — flip, rotate, crop-size and compress all work now.</Text>
+        </>
+      )}
+      {kind === 'favicon' && (
+        <Text style={styles.note}>Creates PNG icons at {tools.FAVICON_SIZES.join(', ')} px in one ZIP — browser tab, Apple touch and PWA sizes included.</Text>
+      )}
+      {kind === 'collage' && (
+        <Text style={styles.note}>Images are arranged in a grid on one A4 page and saved as a print-ready PDF.</Text>
+      )}
+
+      {!!error && <Text style={styles.errorBox}>{error}</Text>}
+      <RunButton busy={busy} label={TOOL_META[tool][0]} onPress={execute} />
+      <ToolResult result={result} onShare={onShare} />
+    </ToolShell>
+  );
+}
+
+function QrToolScreen({ onBack, onShare, onHistory }) {
+  const [text, setText] = useState('https://converthive-web.vercel.app');
+  const [qr, setQr] = useState(null);
+  const { busy, result, error, run, setError } = useToolRunner(onHistory);
+  const generate = () => {
+    try { setQr(encodeQr(text.trim())); setError(''); }
+    catch (e) { setQr(null); setError(e.message || 'Could not make that QR code.'); }
+  };
+  const cell = qr ? Math.max(3, Math.floor(280 / qr.size)) : 0;
+  return (
+    <ToolShell tool="qr" onBack={onBack}>
+      <ToolInput label="Link or text" value={text} onChangeText={setText} placeholder="https://…" autoCapitalize="none" />
+      {!!error && <Text style={styles.errorBox}>{error}</Text>}
+      <RunButton busy={false} label="Generate QR code" onPress={generate} />
+      {qr && (
+        <View style={{ alignItems: 'center', marginTop: 22 }}>
+          <View style={[styles.qrBox, { width: cell * qr.size + 24, height: cell * qr.size + 24 }]}>
+            {qr.modules.map((row, y) => (
+              <View key={y} style={{ flexDirection: 'row' }}>
+                {row.map((dark, x) => (
+                  <View key={x} style={{ width: cell, height: cell, backgroundColor: dark ? INK : '#fff' }} />
+                ))}
+              </View>
+            ))}
+          </View>
+          <Text style={[styles.fileSub, { marginTop: 10 }]}>Version {qr.version} · scan to test</Text>
+          <View style={[styles.twoBtns, { alignSelf: 'stretch' }]}>
+            <Press style={styles.ghostBtn} accessibilityRole="button"
+              onPress={() => run(() => saveQr(qr, 'svg'), 'QR code')}>
+              <Text style={styles.ghostBtnText}>Save SVG</Text>
+            </Press>
+            <Press style={styles.ghostBtn} accessibilityRole="button"
+              onPress={() => run(() => saveQr(qr, 'pdf'), 'QR code')}>
+              <Text style={styles.ghostBtnText}>Save PDF</Text>
+            </Press>
+          </View>
+        </View>
+      )}
+      <ToolResult result={result} onShare={onShare} />
+    </ToolShell>
+  );
+}
+
+function UtilityScreen({ tool, onBack, onShare, onHistory }) {
+  if (tool === 'qr') return <QrToolScreen onBack={onBack} onShare={onShare} onHistory={onHistory} />;
+  const [input, setInput] = useState(tool === 'colour' ? '#5B3DF0' : tool === 'json' ? '{"hello":"world"}' : '');
+  const [output, setOutput] = useState('');
+  const [error, setError] = useState('');
+  const [amount, setAmount] = useState('1');
+  const [group, setGroup] = useState('length');
+  const [from, setFrom] = useState(tool === 'currency' ? 'USD' : 'km');
+  const [to, setTo] = useState(tool === 'currency' ? 'PKR' : 'mi');
+  const [pwLength, setPwLength] = useState('16');
+  const [pwSymbols, setPwSymbols] = useState(true);
+
+  const unitOptions = Object.keys(tools.UNITS[group].units).map((u) => [u, u]);
+  const currencyOptions = Object.keys(tools.CURRENCY.rates).map((c) => [c, c]);
+
+  const compute = () => {
+    setError('');
+    try {
+      if (tool === 'unit') {
+        const v = tools.convertUnit(group, Number(amount), from, to);
+        setOutput(`${amount} ${from} = ${Number(v.toFixed(6))} ${to}`);
+      } else if (tool === 'currency') {
+        const v = tools.convertCurrency(Number(amount), from, to);
+        setOutput(`${amount} ${from} ≈ ${v.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${to}`);
+      } else if (tool === 'password') {
+        setOutput(tools.generatePassword({ length: Number(pwLength) || 16, symbols: pwSymbols }));
+      } else if (tool === 'wordcount') {
+        const c = tools.wordCount(input);
+        setOutput(`${c.words} words · ${c.characters} characters (${c.charactersNoSpaces} without spaces)\n${c.sentences} sentences · ${c.paragraphs} paragraphs · ~${c.readingMinutes} min read`);
+      } else if (tool === 'json') {
+        setOutput(tools.formatJson(input));
+      } else if (tool === 'colour') {
+        const c = tools.describeColor(input);
+        setOutput(`${c.hex}\n${c.rgb}\n${c.hsl}`);
+      }
+    } catch (e) { setError(e.message || 'Check your input.'); setOutput(''); }
+  };
+
+  return (
+    <ToolShell tool={tool} onBack={onBack}>
+      {tool === 'unit' && (
+        <>
+          <ChipRow options={Object.keys(tools.UNITS).map((g) => [g, g[0].toUpperCase() + g.slice(1)])}
+            value={group} onChange={(g) => { setGroup(g); const ks = Object.keys(tools.UNITS[g].units); setFrom(ks[0]); setTo(ks[1] || ks[0]); }} />
+          <ToolInput label="Amount" value={amount} onChangeText={setAmount} keyboardType="numeric" />
+          <Text style={[styles.toolLabel, { marginTop: 14 }]}>From</Text>
+          <ChipRow options={unitOptions} value={from} onChange={setFrom} />
+          <Text style={[styles.toolLabel, { marginTop: 14 }]}>To</Text>
+          <ChipRow options={unitOptions} value={to} onChange={setTo} />
+        </>
+      )}
+      {tool === 'currency' && (
+        <>
+          <ToolInput label="Amount" value={amount} onChangeText={setAmount} keyboardType="numeric" />
+          <Text style={[styles.toolLabel, { marginTop: 14 }]}>From</Text>
+          <ChipRow options={currencyOptions} value={from} onChange={setFrom} />
+          <Text style={[styles.toolLabel, { marginTop: 14 }]}>To</Text>
+          <ChipRow options={currencyOptions} value={to} onChange={setTo} />
+          <Text style={styles.note}>Approximate reference rates from {tools.CURRENCY.updated} — not live market rates. Check your bank before exchanging money.</Text>
+        </>
+      )}
+      {tool === 'password' && (
+        <>
+          <ToolInput label="Length" value={pwLength} onChangeText={setPwLength} keyboardType="numeric" />
+          <ChipRow options={[[true, 'With symbols'], [false, 'Letters + numbers']]} value={pwSymbols} onChange={setPwSymbols} />
+        </>
+      )}
+      {(tool === 'wordcount' || tool === 'json' || tool === 'base64' || tool === 'colour') && (
+        <ToolInput label={tool === 'colour' ? 'Hex colour' : 'Your text'} value={input} onChangeText={setInput}
+          placeholder={tool === 'colour' ? '#5B3DF0' : 'Type or paste here…'}
+          multiline={tool !== 'colour'} autoCapitalize="none"
+          style={tool === 'colour' ? undefined : { minHeight: 110, textAlignVertical: 'top' }} />
+      )}
+      {tool === 'colour' && /^#?[0-9a-f]{3,6}$/i.test(input.trim()) && (
+        <View style={[styles.colourSwatch, { backgroundColor: input.startsWith('#') ? input : `#${input}` }]} />
+      )}
+
+      {!!error && <Text style={styles.errorBox}>{error}</Text>}
+      {tool === 'base64' ? (
+        <View style={styles.twoBtns}>
+          <Press style={[styles.primaryBtn, { flex: 1, marginTop: 20 }]} accessibilityRole="button"
+            onPress={() => { setError(''); try { setOutput(tools.textToBase64(input)); } catch (e) { setError(e.message); } }}>
+            <Text style={styles.primaryBtnText}>Encode</Text>
+          </Press>
+          <Press style={[styles.primaryBtn, { flex: 1, marginTop: 20, backgroundColor: INK }]} accessibilityRole="button"
+            onPress={() => { setError(''); try { setOutput(tools.base64ToText(input)); } catch (e) { setError(e.message); setOutput(''); } }}>
+            <Text style={styles.primaryBtnText}>Decode</Text>
+          </Press>
+        </View>
+      ) : (
+        <RunButton busy={false} label={tool === 'password' ? 'Generate password' : 'Convert'} onPress={compute} />
+      )}
+
+      {!!output && (
+        <View style={[styles.usageCard, { marginTop: 18 }]}>
+          <Text style={styles.toolLabel}>Result</Text>
+          <Text selectable style={styles.toolOutput}>{output}</Text>
+          <Text style={styles.fileSub}>Long-press to copy</Text>
+        </View>
+      )}
+    </ToolShell>
+  );
+}
+
+function ToolScreen({ tool, onBack, onShare, onHistory }) {
+  if (tool.startsWith('pdf-')) return <PdfToolScreen tool={tool} onBack={onBack} onShare={onShare} onHistory={onHistory} />;
+  if (tool.startsWith('image-')) return <ImageToolScreen tool={tool} onBack={onBack} onShare={onShare} onHistory={onHistory} />;
+  return <UtilityScreen tool={tool} onBack={onBack} onShare={onShare} onHistory={onHistory} />;
 }
 
 const styles = StyleSheet.create({
@@ -1244,6 +1880,24 @@ const styles = StyleSheet.create({
   tabItem: { flex: 1, alignItems: 'center', gap: 3, paddingVertical: 4 },
   tabLabel: { fontSize: 10.5, fontWeight: '700', color: MUTED },
   tabLabelActive: { color: BRAND },
+  toolLabel: { fontSize: 13, fontWeight: '800', color: INK, marginBottom: 8 },
+  toolInput: {
+    minHeight: 50, borderRadius: 14, backgroundColor: SURFACE, borderWidth: 1,
+    borderColor: LINE, paddingHorizontal: 16, paddingVertical: 12, fontSize: 15, color: INK,
+  },
+  toolOutput: { fontSize: 16, fontWeight: '700', color: INK, lineHeight: 24, marginVertical: 6 },
+  signPad: {
+    height: 120, borderRadius: 16, backgroundColor: SURFACE, borderWidth: 1.5,
+    borderStyle: 'dashed', borderColor: '#B9A7FF', overflow: 'hidden',
+    alignItems: 'center', justifyContent: 'center',
+  },
+  signDot: { position: 'absolute', width: 4, height: 4, borderRadius: 2, backgroundColor: '#1A1F59' },
+  signHint: { color: MUTED, fontSize: 14 },
+  qrBox: {
+    backgroundColor: '#fff', borderWidth: 1, borderColor: LINE, borderRadius: 18,
+    padding: 12, alignItems: 'center', justifyContent: 'center',
+  },
+  colourSwatch: { height: 72, borderRadius: 16, marginTop: 14, borderWidth: 1, borderColor: LINE },
   centerBtn: {
     width: 58, height: 58, borderRadius: 29, backgroundColor: BRAND, borderWidth: 4,
     borderColor: '#fff', alignItems: 'center', justifyContent: 'center',
