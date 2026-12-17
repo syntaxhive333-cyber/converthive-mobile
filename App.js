@@ -40,14 +40,17 @@ const FMT = {
 };
 const fmtColor = (f) => FMT[String(f).toLowerCase()] || '#5B6172';
 
+// Same 8 popular conversions, order, titles and subtitles as web + iOS.
+// Slot 7 is Compress PDF instead of PDF to Image: Android has no on-device
+// PDF renderer in the OTA-safe JS bundle, so PDF→JPG cannot run here.
 const POPULAR = [
   ['DOCX', 'PDF', 'Word to PDF', 'Perfect layout, every time'],
-  ['PDF', 'Compress', 'Compress PDF', 'Smaller PDF, same pages'],
+  ['PDF', 'DOCX', 'PDF to Word', 'Edit any PDF like a doc'],
   ['HEIC', 'JPG', 'HEIC to JPG', 'iPhone photos, anywhere'],
   ['JPG', 'PDF', 'Image to PDF', 'Photos into one document'],
-  ['XLSX', 'PDF', 'Excel to PDF', 'Sheets to clean PDF'],
-  ['PPTX', 'PDF', 'PowerPoint to PDF', 'Slides to PDF, free'],
-  ['PDF', 'DOCX', 'PDF to Word', 'Edit any PDF like a doc'],
+  ['XLSX', 'PDF', 'Excel to PDF', 'Sheets that print cleanly'],
+  ['PPTX', 'PDF', 'PowerPoint to PDF', 'Slides anyone can open'],
+  ['PDF', 'Compress', 'Compress PDF', 'Smaller PDF, same pages'],
   ['PNG', 'WEBP', 'PNG to WebP', 'Smaller images for web'],
 ];
 
@@ -469,7 +472,7 @@ function HomeScreen({ greeting, online, history, onPick, onCamera, onTools, onHi
         <Text style={styles.searchPlaceholder}>Search 40+ tools — try “HEIC to JPG”</Text>
       </Press>
 
-      <Press style={styles.dropZone} onPress={onPick} accessibilityRole="button" accessibilityLabel="Choose files to convert">
+      <Press style={styles.dropZone} onPress={() => onPick()} accessibilityRole="button" accessibilityLabel="Choose files to convert">
         <View style={styles.dropIcon}>
           <Ionicons name="cloud-upload-outline" size={28} color="#fff" />
         </View>
@@ -495,14 +498,19 @@ function HomeScreen({ greeting, online, history, onPick, onCamera, onTools, onHi
       </View>
       <View style={styles.popGrid}>
         {POPULAR.map(([from, to, title, sub]) => (
-          <Press key={title} style={styles.popCard} onPress={() => onPick(to === 'Compress' ? 'compress-pdf' : to.toLowerCase())} accessibilityRole="button" accessibilityLabel={title}>
-            <View style={styles.badgePair}>
-              <Badge>{from}</Badge>
-              <Text style={styles.badgeArrow}>→</Text>
-              <Badge>{to}</Badge>
+          <Press key={title} style={styles.popCard} onPress={() => onPick(to === 'Compress' ? 'compress-pdf' : to.toLowerCase())} accessibilityRole="button" accessibilityLabel={`${title} — free`}>
+            <View style={styles.popAccent} />
+            <View style={styles.popTop}>
+              <View style={styles.badgePair}>
+                <Badge>{from}</Badge>
+                <Text style={styles.badgeArrow}>→</Text>
+                <Badge>{to}</Badge>
+              </View>
+              <View style={styles.pillReady}><Text style={styles.pillReadyText}>Free</Text></View>
             </View>
             <Text style={styles.popTitle}>{title}</Text>
             <Text style={styles.popSub}>{sub}</Text>
+            <Text style={styles.popCta}>Convert →</Text>
           </Press>
         ))}
       </View>
@@ -701,7 +709,7 @@ function ConvertScreen(props) {
         <>
           <Text style={styles.step}>1 · Your file</Text>
           {queue.length === 0 ? (
-            <Press style={styles.dropZone} onPress={onPick} accessibilityRole="button" accessibilityLabel="Choose a file to convert">
+            <Press style={styles.dropZone} onPress={() => onPick()} accessibilityRole="button" accessibilityLabel="Choose a file to convert">
               <View style={styles.dropIcon}>
                 <Ionicons name="cloud-upload-outline" size={28} color="#fff" />
               </View>
@@ -731,7 +739,7 @@ function ConvertScreen(props) {
 
           {queue.length > 0 && (
             <>
-              <Press style={[styles.ghostBtn, { marginTop: 12 }]} onPress={onPick} accessibilityRole="button">
+              <Press style={[styles.ghostBtn, { marginTop: 12 }]} onPress={() => onPick()} accessibilityRole="button">
                 <Text style={styles.ghostBtnText}>Add more files</Text>
               </Press>
 
@@ -1077,8 +1085,14 @@ const styles = StyleSheet.create({
   popGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
   popCard: {
     width: '48.2%', backgroundColor: SURFACE, borderWidth: 1, borderColor: LINE,
-    borderRadius: 18, padding: 16, gap: 5,
+    borderRadius: 18, padding: 16, gap: 5, overflow: 'hidden',
   },
+  popAccent: {
+    position: 'absolute', top: 0, left: 0, right: 0, height: 3,
+    backgroundColor: BRAND,
+  },
+  popTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 },
+  popCta: { marginTop: 8, color: BRAND, fontWeight: '800', fontSize: 12.5 },
   badgePair: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 },
   badge: { borderRadius: 7, paddingVertical: 4, paddingHorizontal: 8 },
   badgeText: { color: '#fff', fontWeight: '700', fontSize: 10.5, letterSpacing: 0.3 },
